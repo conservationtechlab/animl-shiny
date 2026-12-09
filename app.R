@@ -479,7 +479,7 @@ count_species_over_time <- function(detections, station_col = "station",
 #'   least one sequence
 compute_presence_fraction <- function(counts, species, station_col = "station",
                                       period = "week") {
-  counts$date <- as.Date(counts$datetime)
+  counts$date <- as.Date(format(counts$datetime, "%Y-%m-%d"))
   counts$period_date <- if (period == "week") {
     as.Date(cut(counts$date, "week"))
   } else {
@@ -498,6 +498,113 @@ compute_presence_fraction <- function(counts, species, station_col = "station",
 }
 
 
+#' Max count of each species per sequence
+#' 
+#' For each sequence, finds the most animals of each species that showed 
+#' up together in one image (or video frame). This is not the same as
+#' count_species_over_time(), which averages across the images.
+#' 
+#' @param detections data frame from detect_animals(), with a station
+#'  column already added by derive_station(). Needs the columns
+#'  filepath, datetime, conf and category_label.
+#' @param station_col string, name of the station column
+#' @param confidence_threshold number, detections below this are ignored
+#' @param maxdiff number, max seconds between images in one sequence
+#' @param classes character vector or NULL, which species to count.
+#'  NULL means all of them 
+#'  
+#'@return data frame with one  row per sequence: sequence, station, 
+#'  datetime (earliest in the sequence), and one column per species 
+#'  holding its max count
+max_count_per_sequence <- function(detections, station_col = "station",
+                                   confidence_threshold = 0.3,
+                                   maxdiff = 60, classes = NULL) {
+  
+  #Give every image a sequence number (Same call as Step 5 uses)
+  tagged <- sequence_calculation(
+    detections,
+    station_col = station_col,
+    maxdiff = as.integer(maxdiff)
+  )
+  
+  #make these plain character columns so merge() works later
+  tagged$sequence <- as.character(unlist(tagged$sequence))
+  tagged[[station_col]] <- as.character(unlist(tagged[[station_col]]))
+  
+  #stop early with a clear message if a column is missing
+  needed <- c("filepath", "datetime", "conf", "category_label", station_col, "sequence")
+  missing_cols <- setdiff(needed, names(tagged))
+  if (length(missing_cols) > 0) {
+    stop("Missing columns: ", paste(missing_cols, collapse = ", "))
+  }
+  
+  #If no species were picked, use every label we find
+  if (is.null(classes)) {
+    classes <- unique(tagged$category_label[!is.na(tagged$category_label)])
+  }
+  
+  #An image is  identified by its file (plus frame number for videos)
+  if ("frame" %in% names(tagged)) {
+    tagged$image_id <- paste(tagged$filepath, tagged$frame)
+  } else {
+    tagged$image_id <- as.character(tagged$filepath)
+  }
+  
+  #Only keep detections that are confident enough
+  good <- tagged[!is.na(tagged$conf) & tagged$conf >= confidence_threshold, ]
+  
+  #one row per image. Images with no good detections stay in (Count=0)
+  images <- tagged[!duplicated(tagged$image_id),
+                   c("image_id", "sequence", station_col, "datetime")]
+  
+  #For each species, count how many times it shows up in each image 
+  for (sp in classes){
+    sp_rows <- good[good$category_label %in% sp, ]
+    sp_counts <- table(sp_rows$image_id)
+    images[[sp]] <- as.numeric(sp_counts[images$image_id])
+    images[[sp]][is.na(images[[sp]])] <- 0 #not in the table = 0
+  }
+  
+  #Take the biggest count in each sequence
+  max_counts <- aggregate(images[classes], by = list(sequence=images$sequence), FUN = max)
+  
+  #get the earliest time and station for each sequence
+  seq_times <- aggregate(images$datetime,
+                         by = list(sequence = images$sequence), 
+                         FUN = min)
+  names(seq_times)[2] <- "datetime"
+  seq_station <- images[!duplicated(images$sequence) , c("sequence", station_col)]
+  seq_func <- merge(seq_times, seq_station, by = "sequence")
+  
+  merge(seq_func, max_counts, by = "sequence")
+}
+
+
+#' Max count of each species per day
+#' takes the output of max_count_per_sequence() and finds the biggest 
+#' count for each species for each day per sequence.Sequence with
+#' no datetime are dropped because they can't be put on a day
+#' 
+#' @param seq_counts dataframe from max_count_per_sequence()
+#' @param station_col string, name of the station col
+#' 
+#' @return the dataframe with one row per station per day: station, date,
+#' and one column per species holding its max count that day
+max_count_per_day <- function(seq_counts, station_col="station"){
+  #every column that is not info about sequence is a species
+  species <- setdiff(names(seq_counts), c("sequence", station_col, "datetime"))
+  # format() uses the time as shown, so evening images stay on their own day
+  seq_counts$date <- as.Date(format(seq_counts$datetime, "%Y-%m-%d"))
+  
+  out <- aggregate(seq_counts[species],
+                   by = list( station = seq_counts[[station_col]], 
+                              date = seq_counts$date),
+                   FUN = max)
+  names(out)[1] <- station_col
+  out[order(out[[station_col]], out$date), ]
+  
+  
+}
 # ============================================================================
 # UI -- defines what the user SEES. No logic runs here, just layout.
 # ============================================================================
@@ -702,7 +809,6 @@ ui <- fluidPage(
         "installed (see the COUNTING note at the top of app.R)."
       ),
       
-      
       downloadButton("download_counts", "Download Counts (CSV)")
     ),
     
@@ -718,7 +824,19 @@ ui <- fluidPage(
       hr(),
       
       h4("Species Presence Over Time (by station)"),
-      uiOutput("emergence_plot_ui")
+      uiOutput("emergence_plot_ui"),
+      
+      hr(),
+      
+      h4("Max Count per Sequence (each species)"),
+      downloadButton("download_max_seq", "Download Max per Sequence (CSV)"),
+      DTOutput("max_seq_table"),
+      
+      hr(),
+      
+      h4("Max Count per Day (each species)"),
+      downloadButton("download_max_day", "Download Max per Day (CSV)"),
+      DTOutput("max_day_table")
     )
   )
 )
@@ -941,6 +1059,8 @@ server <- function(input, output, session) {
   })
   
   count_results <- reactiveVal(NULL)
+  max_seq_results <- reactiveVal(NULL)
+  max_day_results <- reactiveVal(NULL)
   
   observeEvent(input$count_species_btn, {
     req(results_data())
@@ -966,6 +1086,14 @@ server <- function(input, output, session) {
         )
         incProgress(0.6)
         count_results(counts)
+        #max count per species per sequence, then per day
+        max_seq <- max_count_per_sequence(
+          dat,
+          confidence_threshold = input$count_confidence_threshold,
+          maxdiff = input$count_maxdiff
+        )
+        max_seq_results(max_seq)
+        max_day_results(max_count_per_day(max_seq))
       })
     }, error = function(e) {
       # Don't presume the cause -- the same tryCatch can surface very
@@ -973,8 +1101,9 @@ server <- function(input, output, session) {
       # column-type issue, etc.), so lead with the actual message and
       # only append the dev-branch hint if the error text itself looks
       # like a missing-attribute/function error (the actual signature
-      # of "animl-py's dev branch isn't installed").
+      # of "animl-r's counting branch isn't installed").
       msg <- conditionMessage(e)
+      #print(conditionCall(e)) #prints the exact line that failed in R console
       looks_like_missing_function <- grepl(
         "has no attribute|not found|could not find function", msg,
         ignore.case = TRUE
@@ -983,8 +1112,9 @@ server <- function(input, output, session) {
       full_msg <- if (looks_like_missing_function) {
         paste0(
           "Counting failed: ", msg,
-          "\n\nThis looks like a missing function -- check that animl-py's ",
-          "dev branch is installed (see the COUNTING note at the top of app.R)."
+          "\n\nThis looks like a missing function -- check that the ",
+          "feature/counting-wrappers branch of animl-r is installed (see ",
+          "the COUNTING note at the top of app.R)."
         )
       } else {
         paste0("Counting failed: ", msg)
@@ -1045,7 +1175,31 @@ server <- function(input, output, session) {
     }
   })
   
-  # ---- Output: counts CSV download -----------------------------------------
+  # ---- Output: max count tables and downloads
+  output$max_seq_table <- renderDT({
+    req(max_seq_results())
+    datatable(max_seq_results(), options = list(scrollX = TRUE, pageLength = 10))
+  })
+  
+  output$max_day_table <- renderDT({
+    req(max_day_results())
+    datatable(max_day_results(), options = list(scrollX = TRUE, pageLength = 10))
+  })
+  
+  output$download_max_seq <- downloadHandler(
+    filename = function() "max_count_per_sequence.csv",
+    content = function(file) {
+      write.csv(max_seq_results(), file, row.names = FALSE)
+    }
+  )
+  
+  output$download_max_day <- downloadHandler(
+    filename = function() "max_count_per_day.csv",
+    content = function(file) {
+      write.csv(max_day_results(), file, row.names = FALSE)
+    }
+  )
+  
   output$download_counts <- downloadHandler(
     filename = function() "species_counts.csv",
     content = function(file) {
